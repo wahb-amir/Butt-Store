@@ -16,7 +16,7 @@ use crate::{
     types::jobs::{BackgroundJob, JobType},
     workers::{
         context::WorkerContext,
-        lifecycle::{PollConfig, run_poll_loop},
+        lifecycle::{AdaptivePollConfig, PollResult, run_adaptive_poll_loop},
     },
 };
 
@@ -27,8 +27,8 @@ const COMPLETION_JOB_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Configuration for the upload-completion worker.
 pub struct UploadCompletionWorkerConfig {
-    pub poll_interval: Duration,
-    pub max_empty_polls: u32,
+    /// Adaptive polling tuning parameters.
+    pub poll: AdaptivePollConfig,
     pub worker_id: String,
 }
 
@@ -39,15 +39,10 @@ pub struct UploadCompletionWorkerConfig {
 /// enqueues a `verify_apk` job — all within a single database transaction.
 pub async fn run(ctx: WorkerContext, config: UploadCompletionWorkerConfig) -> Result<()> {
     let state = Arc::new(ctx.as_app_state());
-
-    let poll_config = PollConfig {
-        poll_interval: config.poll_interval,
-        max_empty_polls: config.max_empty_polls,
-    };
     let worker_id = config.worker_id;
 
-    run_poll_loop(poll_config, move || {
-        let state = Arc::clone(&state);
+    run_adaptive_poll_loop(config.poll, move || {
+        let state: Arc<AppState> = Arc::clone(&state);
         let worker_id = worker_id.clone();
         async move {
             match claim_job_type(&state, JobType::CompleteUpload, &worker_id).await {
@@ -67,12 +62,14 @@ pub async fn run(ctx: WorkerContext, config: UploadCompletionWorkerConfig) -> Re
                     .and_then(|result| result);
                     if let Err(error) = result {
                         error!(job_id = %job.id, error = %error, "Upload completion job failed");
-                        fail_job(&state, job.id, &error.to_string(), true).await?;
+                        if let Err(db_err) = fail_job(&state, job.id, &error.to_string(), true).await {
+                            return PollResult::DbError(db_err);
+                        }
                     }
-                    Ok(true)
+                    PollResult::JobFound
                 }
-                Ok(None) => Ok(false),
-                Err(error) => Err(error),
+                Ok(None) => PollResult::Empty,
+                Err(error) => PollResult::DbError(error),
             }
         }
     })
@@ -86,7 +83,7 @@ pub async fn run(ctx: WorkerContext, config: UploadCompletionWorkerConfig) -> Re
 async fn process_completion_job(state: &AppState, job: &BackgroundJob) -> Result<()> {
     let upload = get_upload_record(&state.db, job.file_id).await?;
     if upload.status != UploadStatus::ProcessingPending {
-        let reason = "Upload is not in PROCESSING_PENDING state";
+        let reason: &str = "Upload is not in PROCESSING_PENDING state";
         fail_job(state, job.id, reason, false).await?;
         update_upload_failure(&state.db, job.file_id, reason).await?;
         return Ok(());
@@ -94,7 +91,7 @@ async fn process_completion_job(state: &AppState, job: &BackgroundJob) -> Result
 
     let block_blob: azure_storage_blob::BlockBlobClient =
         create_block_blob_client(&upload.blob_name)?;
-    let blob = create_blob_client(&upload.blob_name)?;
+    let blob: azure_storage_blob::BlobClient = create_blob_client(&upload.blob_name)?;
     let expected_size = u64::try_from(upload.expected_size_bytes)?;
     let (actual_size, etag) =
         validate_and_commit_with_retry(&block_blob, &blob, expected_size, CHUNK_SIZE_BYTES).await?;

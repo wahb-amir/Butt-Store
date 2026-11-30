@@ -13,7 +13,7 @@ use crate::{
     types::jobs::{BackgroundJob, JobType},
     workers::{
         context::WorkerContext,
-        lifecycle::{PollConfig, run_poll_loop},
+        lifecycle::{AdaptivePollConfig, PollResult, run_adaptive_poll_loop},
     },
 };
 
@@ -21,8 +21,8 @@ const PREPARATION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Configuration for the distribution-preparation worker.
 pub struct ProcessWorkerConfig {
-    pub poll_interval: Duration,
-    pub max_empty_polls: u32,
+    /// Adaptive polling tuning parameters.
+    pub poll: AdaptivePollConfig,
     pub worker_id: String,
 }
 
@@ -33,14 +33,9 @@ pub struct ProcessWorkerConfig {
 /// This worker does not require Azure Blob Storage access.
 pub async fn run(ctx: WorkerContext, config: ProcessWorkerConfig) -> Result<()> {
     let state = Arc::new(ctx.as_app_state());
-
-    let poll_config = PollConfig {
-        poll_interval: config.poll_interval,
-        max_empty_polls: config.max_empty_polls,
-    };
     let worker_id = config.worker_id;
 
-    run_poll_loop(poll_config, move || {
+    run_adaptive_poll_loop(config.poll, move || {
         let state = Arc::clone(&state);
         let worker_id = worker_id.clone();
         async move {
@@ -61,12 +56,14 @@ pub async fn run(ctx: WorkerContext, config: ProcessWorkerConfig) -> Result<()> 
                     };
                     if let Err(e) = result {
                         error!(job_id = %job.id, error = %e, "Preparation job failed");
-                        fail_job(&state, job.id, &e.to_string(), true).await?;
+                        if let Err(db_err) = fail_job(&state, job.id, &e.to_string(), true).await {
+                            return PollResult::DbError(db_err);
+                        }
                     }
-                    Ok(true)
+                    PollResult::JobFound
                 }
-                Ok(None) => Ok(false),
-                Err(e) => Err(e),
+                Ok(None) => PollResult::Empty,
+                Err(e) => PollResult::DbError(e),
             }
         }
     })

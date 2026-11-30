@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 use std::{env, path::Path};
 
 pub fn require_command(command: &str) -> Result<()> {
-    let path = env::var_os("PATH")
+    let path: std::ffi::OsString = env::var_os("PATH")
         .ok_or_else(|| anyhow!("PATH is not set; required command '{command}' cannot be found"))?;
 
     if env::split_paths(&path).any(|directory| {
