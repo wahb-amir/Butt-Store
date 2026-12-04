@@ -85,44 +85,6 @@ async fn recover_expired_jobs(state: &AppState, now: OffsetDateTime) -> Result<(
     Ok(())
 }
 
-/// Claim a specific job by ID (for testing or targeted processing).
-pub async fn claim_job_by_id(
-    state: &AppState,
-    job_id: Uuid,
-    _worker_id: &str,
-) -> Result<Option<BackgroundJob>> {
-    let now = OffsetDateTime::now_utc();
-    let lease_until = now + time::Duration::seconds(WORKER_LEASE_SECONDS);
-
-    let job = query_as::<_, BackgroundJob>(
-        r#"
-        UPDATE background_jobs
-        SET
-            status = 'processing',
-            locked_until = $2,
-            attempts = attempts + 1
-        WHERE id = $1
-          AND status = 'pending'
-          AND available_at <= $3
-        RETURNING
-            id, file_id, job_type, status, attempts,
-            available_at, locked_until, last_error,
-            created_at, completed_at
-        "#,
-    )
-    .bind(job_id)
-    .bind(lease_until)
-    .bind(now)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| {
-        eprintln!("Failed to claim job {job_id}: {e:?}");
-        anyhow::anyhow!("Unable to claim job: {e}")
-    })?;
-
-    Ok(job)
-}
-
 /// Mark a job as completed successfully if this worker still owns its lease.
 pub async fn complete_job(state: &AppState, lease: &JobLease) -> Result<()> {
     let now = OffsetDateTime::now_utc();

@@ -101,7 +101,6 @@ Each binary is now ~30 lines:
 
 ### `src/storage/jobs.rs`
 - `claim_job()` - Atomic claim using `FOR UPDATE SKIP LOCKED`
-- `claim_job_by_id()` - Targeted job claiming
 - `complete_job()` - Mark job as completed
 - `fail_job()` - Mark failed with retry/backoff logic
 - `create_job()` / `create_job_tx()` - Job creation (transactional)
