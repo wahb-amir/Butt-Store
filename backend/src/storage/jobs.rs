@@ -1,3 +1,4 @@
+use crate::workers::lifecycle::heartbeat::JobLease;
 use crate::{
     state::AppState,
     types::jobs::{BackgroundJob, JobType},
@@ -122,11 +123,11 @@ pub async fn claim_job_by_id(
     Ok(job)
 }
 
-/// Mark a job as completed successfully.
-pub async fn complete_job(state: &AppState, job_id: Uuid) -> Result<()> {
+/// Mark a job as completed successfully if this worker still owns its lease.
+pub async fn complete_job(state: &AppState, lease: &JobLease) -> Result<()> {
     let now = OffsetDateTime::now_utc();
 
-    query(
+    let rows_affected = query(
         r#"
         UPDATE background_jobs
         SET
@@ -134,16 +135,32 @@ pub async fn complete_job(state: &AppState, job_id: Uuid) -> Result<()> {
             locked_until = NULL,
             completed_at = $1
         WHERE id = $2
+          AND status = 'processing'
+          AND worker_id = $3
+          AND execution_id = $4
+          AND lease_generation = $5
+          AND locked_until > $1
         "#,
     )
     .bind(now)
-    .bind(job_id)
+    .bind(lease.job_id)
+    .bind(lease.worker_id)
+    .bind(lease.execution_id)
+    .bind(lease.generation)
     .execute(&state.db)
     .await
     .map_err(|e| {
-        eprintln!("Failed to complete job {job_id}: {e:?}");
+        eprintln!("Failed to complete job {}: {e:?}", lease.job_id);
         anyhow::anyhow!("Unable to complete job: {e}")
-    })?;
+    })?
+    .rows_affected();
+
+    if rows_affected == 0 {
+        anyhow::bail!(
+            "Unable to complete job {}: worker no longer owns a valid lease",
+            lease.job_id
+        );
+    }
 
     Ok(())
 }

@@ -71,7 +71,7 @@ pub async fn run(ctx: WorkerContext, config: VerifyWorkerConfig) -> Result<()> {
                     let process = async {
                         timeout(
                             VERIFICATION_TIMEOUT,
-                            process_verification_job(&state, &job, &worker_id),
+                            process_verification_job(&state, &job, &worker_id, &lease),
                         )
                         .await
                         .map_err(|_| {
@@ -128,6 +128,7 @@ async fn process_verification_job(
     state: &AppState,
     job: &BackgroundJob,
     _worker_id: &str,
+    lease: &JobLease,
 ) -> Result<()> {
     let file_id = job.file_id;
 
@@ -222,7 +223,7 @@ async fn process_verification_job(
     create_job_tx(&mut tx, file_id, JobType::PrepareDistribution).await?;
     tx.commit().await?;
 
-    complete_job(state, job.id).await?;
+    complete_job(state, lease).await?;
     info!(job_id = %job.id, file_id = %file_id, "Verification completed successfully");
 
     Ok(())

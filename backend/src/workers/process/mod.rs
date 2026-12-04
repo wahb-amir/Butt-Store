@@ -65,7 +65,7 @@ pub async fn run(ctx: WorkerContext, config: ProcessWorkerConfig) -> Result<()> 
                     let process = async {
                         timeout(
                             PREPARATION_TIMEOUT,
-                            process_preparation_job(&state, &job),
+                            process_preparation_job(&state, &job, &lease),
                         )
                         .await
                         .map_err(|_| {
@@ -119,6 +119,7 @@ pub async fn run(ctx: WorkerContext, config: ProcessWorkerConfig) -> Result<()> 
 async fn process_preparation_job(
     state: &AppState,
     job: &BackgroundJob,
+    lease: &JobLease,
 ) -> Result<()> {
     let file_id = job.file_id;
 
@@ -151,7 +152,7 @@ async fn process_preparation_job(
     // Update upload status to READY_FOR_DISTRIBUTION
     update_upload_status(&state.db, file_id, UploadStatus::ReadyForDistribution).await?;
 
-    complete_job(state, job.id).await?;
+    complete_job(state, lease).await?;
     info!(job_id = %job.id, file_id = %file_id, "Distribution preparation completed successfully");
 
     Ok(())

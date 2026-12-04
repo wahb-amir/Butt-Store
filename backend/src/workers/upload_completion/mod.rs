@@ -71,7 +71,7 @@ pub async fn run(ctx: WorkerContext, config: UploadCompletionWorkerConfig) -> Re
                     let process = async {
                         tokio::time::timeout(
                             COMPLETION_JOB_TIMEOUT,
-                            process_completion_job(&state, &job),
+                            process_completion_job(&state, &job, &lease),
                         )
                         .await
                         .map_err(|_| {
@@ -125,7 +125,11 @@ pub async fn run(ctx: WorkerContext, config: UploadCompletionWorkerConfig) -> Re
 // Job processing
 // ---------------------------------------------------------------------------
 
-async fn process_completion_job(state: &AppState, job: &BackgroundJob) -> Result<()> {
+async fn process_completion_job(
+    state: &AppState,
+    job: &BackgroundJob,
+    lease: &JobLease,
+) -> Result<()> {
     let upload = get_upload_record(&state.db, job.file_id).await?;
     if upload.status != UploadStatus::ProcessingPending {
         let reason: &str = "Upload is not in PROCESSING_PENDING state";
@@ -162,7 +166,7 @@ async fn process_completion_job(state: &AppState, job: &BackgroundJob) -> Result
     }
     create_job_tx(&mut tx, job.file_id, JobType::VerifyApk).await?;
     tx.commit().await?;
-    complete_job(state, job.id).await?;
+    complete_job(state, lease).await?;
     info!(job_id = %job.id, file_id = %job.file_id, etag = %etag, "Upload committed and queued for processing");
     Ok(())
 }
