@@ -62,6 +62,8 @@ pub struct BackgroundJob {
     pub last_error: Option<String>,
     pub created_at: OffsetDateTime,
     pub completed_at: Option<OffsetDateTime>,
+    pub lease_generation: i64,
+    pub execution_id: Uuid,
 }
 
 impl BackgroundJob {

@@ -14,6 +14,7 @@
 pub mod adaptive;
 pub mod fixed;
 pub mod interval;
+pub mod heartbeat;
 
 #[cfg(test)]
 mod tests;
@@ -22,3 +23,4 @@ mod tests;
 pub use adaptive::{AdaptivePollConfig, AdaptivePoller, PollResult, run_adaptive_poll_loop};
 pub use fixed::{PollConfig, run_poll_loop};
 pub use interval::run_interval_loop;
+pub use heartbeat::JobLease;

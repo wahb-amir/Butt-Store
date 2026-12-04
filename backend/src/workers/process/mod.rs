@@ -13,7 +13,10 @@ use crate::{
     types::jobs::{BackgroundJob, JobType},
     workers::{
         context::WorkerContext,
-        lifecycle::{AdaptivePollConfig, PollResult, run_adaptive_poll_loop},
+        lifecycle::{
+            heartbeat::{extend_job_lease,LEASE_HEARTBEAT_INTERVAL}, AdaptivePollConfig, JobLease, PollResult,
+            run_adaptive_poll_loop
+        },
     },
 };
 
@@ -38,22 +41,61 @@ pub async fn run(ctx: WorkerContext, config: ProcessWorkerConfig) -> Result<()> 
     run_adaptive_poll_loop(config.poll, move || {
         let state = Arc::clone(&state);
         let worker_id = worker_id.clone();
+        let execution_id = uuid::Uuid::new_v4().to_string();
         async move {
-            match claim_job_type(&state, JobType::PrepareDistribution, &worker_id).await {
+            match claim_job_type(&state, JobType::PrepareDistribution, &worker_id, &execution_id).await {
                 Ok(Some(job)) => {
                     info!(job_id = %job.id, file_id = %job.file_id, "Claimed distribution preparation job");
-                    let result = match timeout(
-                        PREPARATION_TIMEOUT,
-                        process_preparation_job(&state, &job, &worker_id),
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => Err(anyhow::anyhow!(
-                            "distribution preparation timed out after {} minutes",
-                            PREPARATION_TIMEOUT.as_secs() / 60
-                        )),
+
+                    let worker_id_uuid: uuid::Uuid = match uuid::Uuid::parse_str(&worker_id) {
+                        Ok(worker_id) => worker_id,
+                        Err(error) => {
+                            return PollResult::DbError(anyhow::anyhow!(
+                                "Invalid worker ID UUID: {error}"
+                            ));
+                        }
                     };
+
+                    let lease = JobLease {
+                        job_id: job.id,
+                        worker_id: worker_id_uuid,
+                        execution_id: job.execution_id,
+                        generation: job.lease_generation,
+                    };
+                    let process = async {
+                        timeout(
+                            PREPARATION_TIMEOUT,
+                            process_preparation_job(&state, &job),
+                        )
+                        .await
+                        .map_err(|_| {
+                            anyhow::anyhow!(
+                                "distribution preparation timed out after {} minutes",
+                                PREPARATION_TIMEOUT.as_secs() / 60
+                            )
+                        })?
+                    };
+                    tokio::pin!(process);
+
+                    let mut heartbeat = tokio::time::interval(LEASE_HEARTBEAT_INTERVAL);
+                    heartbeat.tick().await;
+
+                    let result = loop {
+                        tokio::select! {
+                            result = &mut process => break result,
+                            _ = heartbeat.tick() => {
+                                if let Err(error) = extend_job_lease(&state, &lease).await {
+                                    error!(
+                                        job_id = %job.id,
+                                        error = %error,
+                                        "Lease renewal failed; stopping job execution"
+                                    );
+                                    return PollResult::DbError(error);
+                                }
+                            }
+                        }
+                    };
+
                     if let Err(e) = result {
                         error!(job_id = %job.id, error = %e, "Preparation job failed");
                         if let Err(db_err) = fail_job(&state, job.id, &e.to_string(), true).await {
@@ -77,7 +119,6 @@ pub async fn run(ctx: WorkerContext, config: ProcessWorkerConfig) -> Result<()> 
 async fn process_preparation_job(
     state: &AppState,
     job: &BackgroundJob,
-    _worker_id: &str,
 ) -> Result<()> {
     let file_id = job.file_id;
 

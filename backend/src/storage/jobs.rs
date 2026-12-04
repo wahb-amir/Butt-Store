@@ -7,74 +7,51 @@ use sqlx::{query, query_as};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-const WORKER_LEASE_SECONDS: i64 = 1800; // 30 minutes
+const WORKER_LEASE_SECONDS: i64 = 60; // 60 seconds
 const MAX_JOB_ATTEMPTS: i32 = 5;
-
-pub async fn claim_job(state: &AppState, _worker_id: &str) -> Result<Option<BackgroundJob>> {
-    let now = OffsetDateTime::now_utc();
-    let lease_until = now + time::Duration::seconds(WORKER_LEASE_SECONDS);
-    recover_expired_jobs(state, now).await?;
-
-    let job = query_as::<_, BackgroundJob>(
-        r#"
-        UPDATE background_jobs
-        SET
-            status = 'processing',
-            locked_until = $2,
-            attempts = attempts + 1
-        WHERE id = (
-            SELECT id
-            FROM background_jobs
-            WHERE status = 'pending'
-              AND available_at <= $1
-            ORDER BY available_at, created_at
-            FOR UPDATE SKIP LOCKED
-            LIMIT 1
-        )
-        RETURNING
-            id, file_id, job_type, status, attempts,
-            available_at, locked_until, last_error,
-            created_at, completed_at
-        "#,
-    )
-    .bind(now)
-    .bind(lease_until)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| {
-        eprintln!("Failed to claim job: {e:?}");
-        anyhow::anyhow!("Unable to claim job: {e}")
-    })?;
-
-    Ok(job)
-}
 
 pub async fn claim_job_type(
     state: &AppState,
     job_type: JobType,
-    _worker_id: &str,
+    worker_id: &str,
+    execution_id: &str,
 ) -> Result<Option<BackgroundJob>> {
-    let now = OffsetDateTime::now_utc();
+    let now: OffsetDateTime = OffsetDateTime::now_utc();
     let lease_until = now + time::Duration::seconds(WORKER_LEASE_SECONDS);
     recover_expired_jobs(state, now).await?;
 
     query_as::<_, BackgroundJob>(
         r#"
-        UPDATE background_jobs
-        SET status = 'processing', locked_until = $2, attempts = attempts + 1
-        WHERE id = (
-            SELECT id FROM background_jobs
-            WHERE status = 'pending' AND available_at <= $1 AND job_type = $3
-            ORDER BY available_at, created_at
-            FOR UPDATE SKIP LOCKED LIMIT 1
-        )
-        RETURNING id, file_id, job_type, status, attempts,
-                  available_at, locked_until, last_error, created_at, completed_at
+        WITH candidate AS (
+    SELECT id
+    FROM background_jobs
+    WHERE status = 'pending'
+      AND available_at <= $4
+      AND job_type = $3
+    ORDER BY available_at, created_at
+    FOR UPDATE SKIP LOCKED
+    LIMIT 1
+)
+UPDATE background_jobs AS job
+SET status = 'processing',
+    worker_id = $1,
+    execution_id = $2,
+    lease_generation = job.lease_generation + 1,
+    locked_until = $5,
+    attempts = job.attempts + 1
+FROM candidate
+WHERE job.id = candidate.id
+RETURNING job.id, job.file_id, job.job_type, job.status, job.attempts,
+          job.available_at, job.locked_until, job.last_error,
+          job.created_at, job.completed_at,
+          job.worker_id, job.execution_id, job.lease_generation
         "#,
     )
+    .bind(worker_id)
+    .bind(execution_id)
+    .bind(job_type.as_str())
     .bind(now)
     .bind(lease_until)
-    .bind(job_type.as_str())
     .fetch_optional(&state.db)
     .await
     .map_err(|e| anyhow::anyhow!("Unable to claim {} job: {e}", job_type.as_str()))

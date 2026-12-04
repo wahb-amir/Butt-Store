@@ -16,7 +16,11 @@ use crate::{
     types::jobs::{BackgroundJob, JobType},
     workers::{
         context::WorkerContext,
-        lifecycle::{AdaptivePollConfig, PollResult, run_adaptive_poll_loop},
+        lifecycle::{
+            AdaptivePollConfig, PollResult,
+            heartbeat::{JobLease, LEASE_HEARTBEAT_INTERVAL, extend_job_lease},
+            run_adaptive_poll_loop,
+        },
     },
 };
 
@@ -44,28 +48,69 @@ pub async fn run(ctx: WorkerContext, config: UploadCompletionWorkerConfig) -> Re
     run_adaptive_poll_loop(config.poll, move || {
         let state: Arc<AppState> = Arc::clone(&state);
         let worker_id = worker_id.clone();
+        let execution_id = uuid::Uuid::new_v4().to_string();
         async move {
-            match claim_job_type(&state, JobType::CompleteUpload, &worker_id).await {
+            match claim_job_type(&state, JobType::CompleteUpload, &worker_id,&execution_id).await {
                 Ok(Some(job)) => {
                     info!(job_id = %job.id, file_id = %job.file_id, "Claimed upload completion job");
-                    let result = tokio::time::timeout(
-                        COMPLETION_JOB_TIMEOUT,
-                        process_completion_job(&state, &job),
-                    )
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!(
-                            "upload completion timed out after {} minutes",
-                            COMPLETION_JOB_TIMEOUT.as_secs() / 60
+                    let worker_id_uuid: uuid::Uuid = match uuid::Uuid::parse_str(&worker_id) {
+                        Ok(worker_id) => worker_id,
+                        Err(error) => {
+                            return PollResult::DbError(anyhow::anyhow!(
+                                "Invalid worker ID UUID: {error}"
+                            ));
+                        }
+                    };
+                    let lease = JobLease {
+                        job_id: job.id,
+                        worker_id: worker_id_uuid,
+                        execution_id: job.execution_id,
+                        generation: job.lease_generation,
+                    };
+
+                    let process = async {
+                        tokio::time::timeout(
+                            COMPLETION_JOB_TIMEOUT,
+                            process_completion_job(&state, &job),
                         )
-                    })
-                    .and_then(|result| result);
+                        .await
+                        .map_err(|_| {
+                            anyhow::anyhow!(
+                                "upload completion timed out after {} minutes",
+                                COMPLETION_JOB_TIMEOUT.as_secs() / 60
+                            )
+                        })?
+                    };
+                    tokio::pin!(process);
+
+                    let mut heartbeat = tokio::time::interval(LEASE_HEARTBEAT_INTERVAL);
+                    heartbeat.tick().await;
+
+                    let result: std::prelude::v1::Result<(), anyhow::Error> = loop {
+                        tokio::select! {
+                            result = &mut process => break result,
+                            _ = heartbeat.tick() => {
+                                if let Err(error) = extend_job_lease(&state, &lease).await {
+                                    error!(
+                                        job_id = %job.id,
+                                        error = %error,
+                                        "Lease renewal failed; stopping job execution"
+                                    );
+                                    return PollResult::DbError(error);
+                                }
+                            }
+                        }
+                    };
+
                     if let Err(error) = result {
                         error!(job_id = %job.id, error = %error, "Upload completion job failed");
-                        if let Err(db_err) = fail_job(&state, job.id, &error.to_string(), true).await {
+                        if let Err(db_err) =
+                            fail_job(&state, job.id, &error.to_string(), true).await
+                        {
                             return PollResult::DbError(db_err);
                         }
                     }
+
                     PollResult::JobFound
                 }
                 Ok(None) => PollResult::Empty,
